@@ -24,6 +24,7 @@ from torch import nn
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
 
 from .ops import (
+    current_row,
     current_slot,
     feature_rms,
     gate_sink,
@@ -32,6 +33,49 @@ from .ops import (
     short_conv_dynamic,
     short_conv_static,
 )
+
+
+def _paged_mode() -> str:
+    """6f paged-KV mode: '0' off (default), '1' shadow-verify, '2' switch."""
+    return os.environ.get("INKLING2_NPU_PAGED", "0")
+
+
+# Loop passes > 0 register under letter suffixes (".pa"/".pb"): the engine's
+# `extract_layer_index` asserts a layer name carries exactly one integer, so
+# the pass suffix must not add digits.
+_PASS_SUFFIX = {1: "pa", 2: "pb"}
+
+
+class _PagedPassRegistration(AttentionLayerBase):
+    """Engine registration for one loop pass's KV stream (6f).
+
+    A core-loop layer is visited once per loop pass and every visit streams
+    its own K/V history, so the v1 allocator must size and bind one paged
+    cache per (layer, pass) stream.  This proxy is what the engine sees for
+    pass >= 1: it answers the per-layer queries (`get_attn_backend` /
+    `get_kv_cache_spec`) and receives the bound cache (`bind_kv_cache_to_layers`
+    calls `bind_kv_cache`; the `AttentionLayerBase` default stores
+    `self.kv_cache`).  It shares the spec/backend of its owning attention
+    layer, so it lands in the same KV-cache group (identical block table).
+
+    It must subclass `AttentionLayerBase`: the engine enumerates layers
+    with `get_layers_from_vllm_config`, which filters
+    `isinstance(layer, AttentionLayerBase)` — a plain object would be
+    silently dropped from sizing AND binding (found in the 6f mode-1
+    shadow run: only pass-0 streams were verified).
+    """
+
+    def __init__(self, owner: "Inkling2NpuAttention", pass_idx: int) -> None:
+        self.owner = owner
+        self.pass_idx = pass_idx
+        self.kv_cache = None
+        self.impl = None
+
+    def get_attn_backend(self) -> type:
+        return self.owner.get_attn_backend()
+
+    def get_kv_cache_spec(self, vllm_config):
+        return self.owner.get_kv_cache_spec(vllm_config)
 
 
 class Inkling2NpuShortConv(nn.Module):
@@ -210,9 +254,25 @@ class Inkling2NpuAttention(nn.Module, AttentionLayerBase):
     cache is the next round.
     """
 
-    def __init__(self, config, is_local: bool, prefix: str | None = None) -> None:
+    def __init__(
+        self,
+        config,
+        is_local: bool,
+        prefix: str | None = None,
+        num_passes: int = 1,
+    ) -> None:
         super().__init__()
         self.prefix = prefix
+        # 6f: how many loop passes visit this layer (core-loop layers:
+        # `num_loop_passes`; prelude/coda: 1).  Each pass streams its own
+        # K/V history, so under the paged path every (layer, pass) pair is
+        # one engine-registered KV stream.
+        self._num_passes = max(1, int(num_passes))
+        self._paged_mode = _paged_mode()
+        self._reg_names: dict[int, str] = {}
+        self._reg_proxies: dict[int, _PagedPassRegistration] = {}
+        # 6f mode 1: per-pass shadow-verify visit counters (log throttling).
+        self._verify_counts: dict[int, int] = {}
         self.is_local = is_local
         self.num_heads = config.num_attention_heads
         self.num_kv_heads = config.num_key_value_heads
@@ -308,11 +368,29 @@ class Inkling2NpuAttention(nn.Module, AttentionLayerBase):
         # views are accepted (no layout copies needed).
         self._fia = os.environ.get("INKLING2_NPU_FIA", "0") == "1"
         if prefix is not None:
+            self._reg_names[0] = prefix
             self._register_in_forward_context(prefix)
+            if self._paged_mode != "0":
+                # 6f: one engine registration per (layer, pass) KV stream.
+                # Pass 0 is the layer itself; passes >= 1 register a proxy
+                # (same spec -> same KV-cache group -> same block table,
+                # separate bound cache per stream).
+                for p in range(1, self._num_passes):
+                    suffix = _PASS_SUFFIX.get(p)
+                    if suffix is None:
+                        raise ValueError(
+                            f"no pass-suffix defined for pass {p} "
+                            f"(layer {prefix})"
+                        )
+                    name = f"{prefix}.{suffix}"
+                    self._reg_names[p] = name
+                    proxy = _PagedPassRegistration(self, p)
+                    self._reg_proxies[p] = proxy
+                    self._register_in_forward_context(name, proxy)
 
     # ----- v1 engine layer interface (AttentionLayerBase) -----
 
-    def _register_in_forward_context(self, prefix: str) -> None:
+    def _register_in_forward_context(self, prefix: str, obj=None) -> None:
         from vllm.config import get_current_vllm_config
 
         try:
@@ -325,7 +403,7 @@ class Inkling2NpuAttention(nn.Module, AttentionLayerBase):
         forward_context = cfg.compilation_config
         if prefix in forward_context.static_forward_context:
             raise ValueError(f"Duplicate layer name: {prefix}")
-        forward_context.static_forward_context[prefix] = self
+        forward_context.static_forward_context[prefix] = self if obj is None else obj
 
     def get_attn_backend(self) -> type:
         from .backend import Inkling2NpuAttentionBackend
@@ -349,8 +427,16 @@ class Inkling2NpuAttention(nn.Module, AttentionLayerBase):
                 vllm_config.model_config,
             ),
         )
-        if self.window is not None:
+        if self.window is not None and self._paged_mode == "0":
             return SlidingWindowSpec(sliding_window=self.window, **common)
+        # 6f: under the paged path every stream registers as FULL attention.
+        # The local layers' window is enforced by the rel-bias math (the
+        # `-inf` out-of-extent mask), not by the manager; a
+        # SlidingWindowManager would evict out-of-window blocks and the
+        # naive "block j covers tokens [j*bs, (j+1)*bs)" gather arithmetic
+        # no longer holds.  Full-attention paged storage matches the
+        # self-managed caches' semantics exactly (nothing dropped); SWA
+        # eviction as a memory optimization is follow-up work.
         return FullAttentionSpec(**common)
 
     def reset_state(self) -> None:
@@ -415,6 +501,23 @@ class Inkling2NpuAttention(nn.Module, AttentionLayerBase):
             cache["v"][:n].copy_(prev[1])
             cache["kpos"][:n].copy_(self._kpos[key])
             cache["wptr"].fill_(n)
+        elif self._paged_mode == "2":
+            # 6f mode 2: no legacy cat cache exists; seed from the engine's
+            # paged rows instead (eager, before the first decode capture /
+            # after a prefill).  `n` excludes the current T=1 token, which
+            # `_graph_forward` appends right after this seeding.
+            info = self._paged_lookup(key[1])
+            if info is not None:
+                n = self._paged_seq_len(info) - 1
+                assert 0 <= n <= s_pad, (key, n, s_pad)
+                if n:
+                    kg, vg = self._paged_gather_rows(info, n)
+                    cache["k"][:n].copy_(kg)
+                    cache["v"][:n].copy_(vg)
+                    cache["kpos"][:n].copy_(
+                        torch.arange(n, device=cache["kpos"].device)
+                    )
+                cache["wptr"].fill_(n)
         return cache
 
     def resize_graph_caches(self, slot: int, s_pad: int) -> None:
@@ -463,6 +566,176 @@ class Inkling2NpuAttention(nn.Module, AttentionLayerBase):
         wptr.add_(1)
         return kc, vc, kpos
 
+    # ----- 6f: engine paged KV (block-table read/write) -----
+
+    def _paged_cache(self, pass_idx: int):
+        """The (k_cache, v_cache) bound for `pass_idx`'s registration, or None.
+
+        Pass 0's cache is bound onto the layer itself (`bind_kv_cache_to_layers`
+        -> `AttentionLayerBase.bind_kv_cache` stores `self.kv_cache`); passes
+        >= 1 onto their proxy.  Returns a `(k, v)` tuple of
+        `(num_blocks, Hkv, bs, D)` views, or None when the engine has not
+        (yet) bound the paged caches.
+        """
+        if pass_idx == 0:
+            raw = getattr(self, "kv_cache", None)
+        else:
+            proxy = self._reg_proxies.get(pass_idx)
+            raw = None if proxy is None else proxy.kv_cache
+        if raw is None:
+            return None
+        if isinstance(raw, (tuple, list)):
+            if len(raw) != 2:
+                return None
+            return raw[0], raw[1]
+        # Single stacked tensor (2, num_blocks, Hkv, bs, D) on other paths.
+        if raw.dim() != 5 or raw.shape[0] != 2:
+            return None
+        return raw[0], raw[1]
+
+    def _paged_md(self):
+        """This layer's CommonAttentionMetadata from the forward context."""
+        from vllm.forward_context import get_forward_context
+
+        try:
+            fc = get_forward_context()
+        except Exception:
+            return None
+        raw = getattr(fc, "attn_metadata", None)
+        if not isinstance(raw, dict):
+            return None
+        for name in (self._reg_names.get(0), *(
+            self._reg_names[p] for p in sorted(self._reg_names) if p
+        )):
+            md = raw.get(name)
+            if md is not None:
+                return md
+        return None
+
+    def _paged_lookup(self, pass_idx: int):
+        """Everything the paged store needs this visit, or None when the
+        paged path is inactive (mode off / standalone / unbound caches /
+        no metadata row)."""
+        if self._paged_mode == "0" or self.prefix is None:
+            return None
+        caches = self._paged_cache(pass_idx)
+        if caches is None:
+            return None
+        md = self._paged_md()
+        if md is None:
+            return None
+        row = current_row()
+        if row is None or row >= int(md.seq_lens.shape[0]):
+            return None
+        return {"kc": caches[0], "vc": caches[1], "md": md, "row": row}
+
+    @staticmethod
+    def _paged_bids_offs(slots: torch.Tensor, bs: int):
+        slots = slots.to(torch.int64)
+        return slots // bs, slots % bs
+
+    def _paged_write(self, info, k: torch.Tensor, v: torch.Tensor) -> None:
+        """Append this visit's K/V rows at the engine-allocated slots.
+
+        Advanced-index assignment on the (block, offset) decomposition —
+        no contiguity assumption on the bound cache views.  `slots` come
+        from the metadata's `slot_mapping` (this segment's slice).
+        """
+        md, row = info["md"], info["row"]
+        kc, vc = info["kc"], info["vc"]
+        bs = kc.shape[2]
+        T = k.shape[0]
+        qsl = md.query_start_loc_cpu
+        lo = int(qsl[row]) if not isinstance(qsl, torch.Tensor) else int(qsl[row])
+        slots = md.slot_mapping[lo : lo + T]
+        bids, offs = self._paged_bids_offs(slots, bs)
+        kc[bids, :, offs, :] = k
+        vc[bids, :, offs, :] = v
+
+    def _paged_gather_rows(self, info, n: int):
+        """K/V rows `[0, n)` of the request (block-table gather) + positions.
+
+        A request's positions are contiguous `0..n-1`, so the gathered
+        rows' positions are `arange(n)`; blocks are full-attention (no
+        eviction, see `get_kv_cache_spec`), so block `j` of the row
+        covers tokens `[j*bs, (j+1)*bs)`.
+        """
+        md, row = info["md"], info["row"]
+        kc, vc = info["kc"], info["vc"]
+        bs = kc.shape[2]
+        dev = kc.device
+        nb = (n + bs - 1) // bs
+        bt = md.block_table_tensor[row, :nb].to(torch.int64)
+        tok = torch.arange(bs, device=dev)
+        rows = (bt[:, None] * bs + tok[None, :]).reshape(-1)[:n]
+        bids, offs = self._paged_bids_offs(rows, bs)
+        kg = kc[bids, :, offs, :]
+        vg = vc[bids, :, offs, :]
+        return kg, vg
+
+    def _paged_seq_len(self, info) -> int:
+        return int(info["md"].seq_lens[info["row"]].item())
+
+    def _paged_store(self, k, v, info):
+        """Mode-2 eager store: write at the slots, gather `[0, seq_len)`."""
+        self._paged_write(info, k, v)
+        n = self._paged_seq_len(info)
+        kg, vg = self._paged_gather_rows(info, n)
+        kpos = torch.arange(n, device=kg.device)
+        return kg, vg, kpos
+
+    def _reseed_graph_cache(self, cache, k_all, v_all) -> None:
+        """Refresh a live fixed graph cache from the given rows (6f; the
+        T>1 branch of `forward` used to inline this for the cat path)."""
+        n2 = k_all.shape[0]
+        assert n2 <= cache["k"].shape[0], (n2, cache["k"].shape[0])
+        cache["k"].zero_()
+        cache["v"].zero_()
+        cache["k"][:n2].copy_(k_all)
+        cache["v"][:n2].copy_(v_all)
+        cache["kpos"].fill_(2**31 - 1)
+        cache["kpos"][:n2].copy_(torch.arange(n2, device=k_all.device))
+        cache["wptr"].fill_(n2)
+
+    def _paged_shadow_verify(self, k, v, k_all, v_all, kpos, info, pass_idx):
+        """Mode 1: write the paged cache in parallel with the legacy store
+        and compare the gathered rows against the legacy cache (bit-exact
+        expected).  Never changes the attention inputs."""
+        self._paged_write(info, k, v)
+        n = self._paged_seq_len(info)
+        S = k_all.shape[0]
+        path = os.environ.get("INKLING2_PAGED_VERIFY")
+        line = None
+        if n != S:
+            line = (
+                f"LEN-MISMATCH L={n} legacy S={S} pass={pass_idx} "
+                f"prefix={self.prefix}"
+            )
+        else:
+            kg, vg = self._paged_gather_rows(info, n)
+            dk = float((kg.float() - k_all.float()).abs().max())
+            dv = float((vg.float() - v_all.float()).abs().max())
+            dp = int(
+                (torch.arange(n, device=kpos.device) - kpos).abs().max()
+            )
+            cnt = self._verify_counts.get(pass_idx, 0) + 1
+            self._verify_counts[pass_idx] = cnt
+            if dk or dv or dp:
+                line = (
+                    f"MISMATCH pass={pass_idx} prefix={self.prefix} "
+                    f"dk={dk:.3e} dv={dv:.3e} dpos={dp}"
+                )
+            elif cnt == 1 and path:
+                with open(path, "a") as f:
+                    f.write(
+                        f"shadow-ok pass={pass_idx} prefix={self.prefix} "
+                        f"L={n} T={k.shape[0]}\n"
+                    )
+                return
+        if line is not None and path:
+            with open(path, "a") as f:
+                f.write(line + "\n")
+
     def forward(
         self,
         positions: torch.Tensor,
@@ -509,11 +782,30 @@ class Inkling2NpuAttention(nn.Module, AttentionLayerBase):
 
         # Present K/V of this visit into the pass's cache, attend over all.
         state_key = (current_slot(), pass_idx)
+        paged_info = None  # set by the mode-1/2 eager branch below
         if self._graph_mode and T == 1:
             # Capture-friendly fixed-size cache: in-place append at the
             # device cursor, attention over the padded buffer (sentinel
             # positions get -inf relative bias -> zero probability).
+            # Paged mode 2 seeds this cache from the engine's paged rows
+            # (see `_graph_cache`); decode replays stay on this buffer, so
+            # the paged path covers prefill + eager decode, graph decode
+            # keeps the self-managed fixed cache (see module doc, 6f).
+            # NOTE: no `_paged_lookup` on this branch -- it host-syncs
+            # (`seq_lens.item`) and this path also runs inside NPU-graph
+            # capture, where a sync is illegal.
             k_all, v_all, kpos = self._graph_forward(positions, k, v, pass_idx)
+        elif self._paged_mode != "0" and (paged_info := self._paged_lookup(pass_idx)) is not None and self._paged_mode == "2":
+            # 6f mode 2: the engine's paged cache IS the store.  Write this
+            # visit's rows at the allocator's slots, gather `[0, seq_len)`
+            # back through the block table, attend over that (positions of
+            # a request are contiguous, so `kpos == arange(seq_len)`).
+            k_all, v_all, kpos = self._paged_store(k, v, paged_info)
+            # Keep any live fixed graph cache in step (a later chunked
+            # prefill must not leave a decode capture on stale rows).
+            cache = self._gcache.get(state_key)
+            if cache is not None:
+                self._reseed_graph_cache(cache, k_all, v_all)
         else:
             prev = self._kv.get(state_key)
             if prev is not None:
@@ -529,31 +821,29 @@ class Inkling2NpuAttention(nn.Module, AttentionLayerBase):
                 kpos = positions.contiguous().clone()
             self._kv[state_key] = (k_all, v_all)
             self._kpos[state_key] = kpos
+            if paged_info is not None:
+                # 6f mode 1: shadow-write the paged cache and compare the
+                # gathered rows with the legacy store (outputs unchanged).
+                self._paged_shadow_verify(
+                    k, v, k_all, v_all, kpos, paged_info, pass_idx
+                )
             # A T>1 forward (prefill / later chunked-prefill chunks) grew the
             # cat-based cache: re-seed the fixed-size graph cache in place so
             # the next captured replay continues from the new state (the
             # captured graph keeps pointing at the same buffers).
             cache = self._gcache.get(state_key)
             if cache is not None:
-                n2 = k_all.shape[0]
-                # Buffer size, not the global `_s_pad`: with s_pad buckets
-                # (6e) another slot's cache may use a different bucket.
-                assert n2 <= cache["k"].shape[0], (
-                    state_key, n2, cache["k"].shape[0]
-                )
-                cache["k"].zero_()
-                cache["v"].zero_()
-                cache["k"][:n2].copy_(k_all)
-                cache["v"][:n2].copy_(v_all)
-                cache["kpos"].fill_(2**31 - 1)
-                cache["kpos"][:n2].copy_(kpos)
-                cache["wptr"].fill_(n2)
+                self._reseed_graph_cache(cache, k_all, v_all)
 
         import os
 
         attn_dump = os.getenv("INKLING2_DUMP_ATTN")
         if attn_dump and (self.prefix or "").endswith("layers.0.attn"):
-            prev_s = 0 if prev is None else int(prev[0].shape[0])
+            # 6f: `prev` only exists on the legacy branch (mode-2's paged
+            # branch and the graph branch do not define it).
+            prev_s = 0 if locals().get("prev") is None else int(
+                prev[0].shape[0]
+            )
             ksum = float(k_all[: max(prev_s, 1)].float().abs().sum())
             with open(attn_dump, "a") as f:
                 f.write(

@@ -143,6 +143,12 @@ class NpuDecoderLayer(nn.Module):
         self.attn = Inkling2NpuAttention(
             config, self.is_local,
             prefix=f"{prefix}layers.{layer_id}.attn" if prefix else None,
+            # 6f: core-loop layers are visited once per loop pass, each
+            # visit streaming its own K/V history -> one paged KV stream
+            # per (layer, pass) for the engine allocator to size.
+            num_passes=config.num_loop_passes
+            if layer_id in config.loop_core_layers
+            else 1,
         )
         self.attn_norm = NpuRMSNorm(hidden, eps, num_inputs=self.num_attn_inputs)
         self.mlp_norm = NpuRMSNorm(hidden, eps)
@@ -625,6 +631,7 @@ class Inkling2LoopForConditionalGeneration(nn.Module):
             # (The v1 engine's profile run also lands here: a full state
             # reset clears any engine-path leftovers.)
             ops.set_current_slot(0)
+            ops.set_current_row(None)  # no metadata row standalone (6f)
             if bool(positions[0] == 0):
                 self.reset_state()
                 self._live = {}
@@ -633,6 +640,7 @@ class Inkling2LoopForConditionalGeneration(nn.Module):
                     self.model.embed_tokens(input_ids)
                 )
             return self.model(positions, inputs_embeds)
+        seg_rows = reqs[1]
 
         # Engine path: the batch holds tokens of several requests
         # (adjacent `query_start_loc` segments).  State slots are assigned
@@ -650,7 +658,7 @@ class Inkling2LoopForConditionalGeneration(nn.Module):
         # (`ops.set_current_slot`) is therefore race-free under TP=1.
         import os
 
-        segs = [(lo, hi) for lo, hi in reqs]
+        segs = reqs[0]
         # Auto-opt engine decode into NPU graph capture (6c).  Env switches:
         # INKLING2_NPU_GRAPH=0 keeps the eager path (A/B measurement);
         # INKLING2_NPU_GRAPH_S_PAD sizes the padded capture cache (must
@@ -682,7 +690,13 @@ class Inkling2LoopForConditionalGeneration(nn.Module):
         # T=1 segments fall back to the eager path; the next all-decode
         # forward replays the graphs as usual.
         eager_mix = any(hi - lo > 1 for _, lo, hi in assigned)
-        for slot, lo, hi in assigned:
+        for order, (slot, lo, hi) in enumerate(assigned):
+            # 6f: the segment's row in the attention metadata (its index in
+            # the full query_start_loc row list, padded rows included) — the
+            # block-table / slot-mapping / seq-lens row the paged-KV path
+            # addresses.  Set for every segment, eager and graph-warmup
+            # (capture/replay never reads it).
+            ops.set_current_row(seg_rows[order])
             if (
                 hi - lo == 1
                 and self._graph_s_pad is not None
@@ -756,11 +770,15 @@ class Inkling2LoopForConditionalGeneration(nn.Module):
         return out
 
     def _batch_requests(self, positions: torch.Tensor):
-        """`(lo, hi)` per non-empty request segment, or None if unavailable.
+        """`((lo, hi), ...), (row, ...)` per non-empty request segment, or
+        None if unavailable.
 
         Segments come from the common attention metadata's
         `query_start_loc` (the engine token layout is grouped by request,
-        adjacent).  Returns None outside the engine (standalone parity
+        adjacent).  `row` is the segment's index in the FULL query-start-loc
+        row list (including empty/padded rows) — the metadata row whose
+        `block_table` / `slot_mapping` / `seq_lens` entries address this
+        request (6f).  Returns None outside the engine (standalone parity
         runs) or when the metadata is missing.
         """
         try:
@@ -789,12 +807,14 @@ class Inkling2LoopForConditionalGeneration(nn.Module):
         if num_reqs < 1:
             return None
         segs = []
+        rows = []
         for b in range(num_reqs):
             lo, hi = int(bounds[b]), int(bounds[b + 1])
             if lo == hi:
                 continue  # padded row
             segs.append((lo, hi))
-        return segs or None
+            rows.append(b)
+        return (segs, rows) if segs else None
 
     def embed_input_ids(self, input_ids: torch.Tensor) -> torch.Tensor:
         """`VllmModel` protocol: text embeddings (norm applied)."""

@@ -343,6 +343,24 @@ def current_slot() -> int:
     return _current_slot
 
 
+# 6f: the current segment's row in the engine's attention metadata (its index
+# among the non-empty `query_start_loc` segments = the `block_table` /
+# `seq_lens` / `slot_mapping` row the paged-KV path addresses).  None outside
+# the engine (standalone / profile-less runs) -- then the paged path is
+# inactive.  Set alongside the slot by loop.py's engine forward.
+
+_current_row: int | None = None
+
+
+def set_current_row(row: int | None) -> None:
+    global _current_row
+    _current_row = None if row is None else int(row)
+
+
+def current_row() -> int | None:
+    return _current_row
+
+
 __all__ = [
     "attn_res",
     "attn_res_view",
@@ -355,8 +373,10 @@ __all__ = [
     "log_scaling_tau",
     "rel_bias",
     "current_slot",
+    "current_row",
     "rms_norm",
     "set_current_slot",
+    "set_current_row",
     "short_conv_dynamic",
     "short_conv_static",
 ]
