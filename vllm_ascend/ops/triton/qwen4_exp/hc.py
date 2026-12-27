@@ -650,6 +650,62 @@ def _hc_combine_final_rowpair(
 # Row-pair launch is a tuning policy, not a validity restriction. Small
 # batches use less work in the stream-tiled path; unrolling many channels
 # reverses the row-pair gain. Keep the established bounded feature regime.
+@triton.jit
+def _hc_combine_final_persistent_kernel(
+    hs_ptr,
+    bo_ptr,
+    inj_ptr,
+    out_ptr,
+    T,
+    H: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    HC: tl.constexpr,
+    NUM_PROGS: tl.constexpr,
+):
+    '''Persistent AIV combine_final: reads block_output once per row across all HC streams.'''
+    pid = tl.program_id(0)
+    cols = tl.arange(0, BLOCK_H)
+    mask = cols < H
+    D: tl.constexpr = HC * H
+    t = pid
+    while t < T:
+        t64 = t.to(tl.int64)
+        bo = tl.load(bo_ptr + t64 * H + cols, mask=mask, other=0.0).to(tl.float32)
+        base = t64 * D
+        for c in tl.static_range(HC):
+            w = tl.load(inj_ptr + t64 * HC + c).to(tl.float32)
+            h = tl.load(hs_ptr + base + c * H + cols, mask=mask, other=0.0).to(tl.float32)
+            tl.store(out_ptr + base + c * H + cols, (h + w * bo).to(tl.bfloat16), mask=mask)
+        t += NUM_PROGS
+
+
+def _hc_combine_final_persistent(
+    residual: torch.Tensor,
+    block_output: torch.Tensor,
+    injection: torch.Tensor,
+    hc_count: int,
+    rows: int,
+    group_dim: int,
+) -> torch.Tensor:
+    from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+
+    output = residual.new_empty(residual.shape)
+    if rows:
+        num_progs = min(get_vectorcore_num(), rows)
+        _hc_combine_final_persistent_kernel[(num_progs,)](
+            residual,
+            block_output,
+            injection,
+            output,
+            rows,
+            H=group_dim,
+            BLOCK_H=triton.next_power_of_2(group_dim),
+            HC=hc_count,
+            NUM_PROGS=num_progs,
+        )
+    return output
+
+
 _HC_ROWPAIR_MIN_ROWS = 16
 _HC_ROWPAIR_MAX_CHANNELS = 8
 _HC_ROWPAIR_MAX_GROUP_DIM = 4096
@@ -665,6 +721,23 @@ def _hc_combine_final(
     if block_output.device != residual.device or (injection is not None and injection.device != residual.device):
         raise ValueError("HC combine inputs must be on the same NPU device")
     rows, group_dim, block_rows = _validate_combine_final_inputs(residual, block_output, injection, hc_count)
+    is_non_pow2 = group_dim > 0 and (group_dim & (group_dim - 1)) != 0
+    if (
+        _textgr_decomposed_nz_supported()
+        and injection is not None
+        and hc_count == 4
+        and rows > 0
+        and block_rows == rows
+        and group_dim <= _HC_ROWPAIR_MAX_GROUP_DIM
+        and residual.dtype == torch.bfloat16
+        and block_output.dtype == torch.bfloat16
+        and injection.dtype == torch.bfloat16
+        and residual.is_contiguous()
+        and block_output.is_contiguous()
+        and injection.is_contiguous()
+        and (is_non_pow2 or rows <= 2048)
+    ):
+        return _hc_combine_final_persistent(residual, block_output, injection, hc_count, rows, group_dim)
     if (
         _textgr_decomposed_nz_supported()
         and rows >= _HC_ROWPAIR_MIN_ROWS

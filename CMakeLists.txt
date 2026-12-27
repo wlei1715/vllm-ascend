@@ -62,6 +62,9 @@ else()
     ascendc_library(vllm_ascend_kernels SHARED
         ${VLLM_ASCEND_CUSTOM_OP}
     )
+    if(NOT SOC_VERSION MATCHES "ascend310p.*")
+        ascendc_include_directories(vllm_ascend_kernels PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/csrc/third_party/catlass/include)
+    endif()
     # Let the LoRA kernels see the 310P platform so the bf16 branch is compiled
     # out consistently in both the host and device passes (310P has no bf16
     # vector support; the Python side already falls back to torch ops).
