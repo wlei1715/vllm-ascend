@@ -62,3 +62,4 @@ import vllm_ascend.patch.worker.patch_dflash_speculator  # noqa
 import vllm_ascend.patch.worker.patch_dspark  # noqa
 
 import vllm_ascend.patch.worker.patch_external_weight_filter  # noqa
+import vllm_ascend.patch.worker.patch_greedy_argmax  # noqa

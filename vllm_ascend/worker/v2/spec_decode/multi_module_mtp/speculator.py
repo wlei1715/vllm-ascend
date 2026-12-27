@@ -94,6 +94,12 @@ class AscendMultiModuleMTPSpeculator(MultiModuleMTPSpeculator):
     def load_model(self, target_model: torch.nn.Module) -> None:
         self._fixup_draft_model_config()
         super().load_model(target_model)
+        from vllm_ascend.worker.v2.spec_decode.target_dependent_ar.speculator import (
+            _maybe_enable_w8a8_draft_lm_head,
+        )
+
+        if getattr(self, "model", None) is not None:
+            _maybe_enable_w8a8_draft_lm_head(self.model)
 
     def _create_draft_vllm_config(self) -> VllmConfig:
         parallel_config = get_mtp_draft_parallel_config(self.vllm_config)
