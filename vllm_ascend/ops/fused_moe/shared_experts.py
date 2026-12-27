@@ -1,3 +1,4 @@
+import os
 #
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 # This file is a part of the vllm-ascend project.
@@ -20,6 +21,7 @@ from functools import wraps
 from typing import TypeAlias
 
 import torch
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 import torch.nn.functional as F
 import torch_npu
 from vllm.config import get_current_vllm_config
@@ -854,22 +856,63 @@ class AscendSharedExperts:
     def _apply_output_gate(
         self, hidden_states: torch.Tensor, shared_out: torch.Tensor, routed_output: PendingRoutedOutput | None = None
     ) -> torch.Tensor:
-        # Qwen3-Next specific gating mechanism
+        # Qwen3-Next / Qwen4 specific gating mechanism
         if hasattr(self.layer, "expert_gate") and self.layer.expert_gate is not None:
-            gate_out, _ = self.layer.expert_gate(hidden_states)  # type: ignore
+            expert_gate = self.layer.expert_gate
             if routed_output is not None:
+                routed_tensor, ready = routed_output
+                row_offset = (
+                    self.moe_config.tp_group.rank_in_group * shared_out.shape[0]
+                    if self.parallel_mode() is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
+                    else 0
+                )
+                gate_w = getattr(expert_gate, "weight", None)
+                if (
+                    os.environ.get("VLLM_ASCEND_DISABLE_ASCENDC_SHARED_GATE", "0") != "1"
+                    and get_ascend_device_type() == AscendDeviceType.A3
+                    and hasattr(torch.ops, "_C_ascend")
+                    and hasattr(torch.ops._C_ascend, "fused_shared_gate_dot_add")
+                    and getattr(expert_gate, "bias", None) is None
+                    and gate_w is not None
+                    and gate_w.dtype == torch.bfloat16
+                    and gate_w.ndim == 2
+                    and gate_w.shape[0] == 1
+                    and gate_w.is_contiguous()
+                    and hidden_states.dtype == torch.bfloat16
+                    and shared_out.dtype == torch.bfloat16
+                    and routed_tensor.dtype == torch.bfloat16
+                    and hidden_states.ndim == 2
+                    and hidden_states.shape == shared_out.shape
+                    and 0 < shared_out.shape[0] <= 256
+                    and gate_w.shape[1] == hidden_states.shape[1]
+                    and hidden_states.shape[1] % 64 == 0
+                    and hidden_states.is_contiguous()
+                    and shared_out.is_contiguous()
+                    and routed_tensor.is_contiguous()
+                    and row_offset + shared_out.shape[0] <= routed_tensor.shape[0]
+                    and not torch.compiler.is_compiling()
+                ):
+                    torch.npu.current_stream().wait_event(ready)
+                    routed_slice = (
+                        routed_tensor
+                        if row_offset == 0 and routed_tensor.shape[0] == shared_out.shape[0]
+                        else routed_tensor[row_offset : row_offset + shared_out.shape[0]]
+                    )
+                    return torch.ops._C_ascend.fused_shared_gate_dot_add(
+                        hidden_states, gate_w, shared_out, routed_slice
+                    )
+                gate_out, _ = expert_gate(hidden_states)  # type: ignore
                 # Lazy loading avoids initializing Triton for models without
                 # gated shared experts. The runner has checked reductions.
                 from vllm_ascend.ops.triton.qwen4_exp.moe_gate_add import shared_expert_gate_add
 
-                routed_tensor, ready = routed_output
                 # Only the tail reads routed output. Keep activation, Down
                 # and gate projection overlapped with routed execution.
                 torch.npu.current_stream().wait_event(ready)
                 if self.parallel_mode() is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY:
-                    row_offset = self.moe_config.tp_group.rank_in_group * shared_out.shape[0]
                     return shared_expert_gate_add(shared_out, gate_out, routed_tensor, row_offset)
                 return shared_expert_gate_add(shared_out, gate_out, routed_tensor)
+            gate_out, _ = expert_gate(hidden_states)  # type: ignore
             shared_out = F.sigmoid(gate_out) * shared_out
         return shared_out
 

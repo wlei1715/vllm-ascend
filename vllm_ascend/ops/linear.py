@@ -1,3 +1,4 @@
+import os
 # Copyright (c) 2025 Huawei Technologies Co., Ltd. All Rights Reserved.
 # This file is a part of the vllm-ascend project.
 #
@@ -26,6 +27,7 @@ AscendRowParallelLinear and AscendColumnParallelLinear.
 """
 
 import torch
+from vllm_ascend.utils import AscendDeviceType, get_ascend_device_type
 import torch.nn as nn
 from torch.nn.parameter import Parameter
 from vllm.config import get_current_vllm_config, get_current_vllm_config_or_none
@@ -151,6 +153,29 @@ class AscendUnquantizedLinearMethod(WeightSwitchMixin, UnquantizedLinearMethod):
             # during RL weight updates. vLLM main (#62326) dropped `prefer_copy`
             # and keeps the parameter object by default.
             replace_parameter(layer, "weight_fp32", new_fp32)
+            # On Atlas A3, if the checkpoint router weight is lossless BF16, also
+            # cache a CATLASS zN BF16 view for router_aic_bf16_to_fp32 (exact FP32
+            # L0C accumulation, half HBM traffic, zero BF16->FP32 activation cast).
+            if (
+                os.environ.get("VLLM_ASCEND_DISABLE_ASCENDC_ROUTER_GEMM", "0") != "1"
+                and get_ascend_device_type() == AscendDeviceType.A3
+                and hasattr(torch.ops, "_C_ascend")
+                and hasattr(torch.ops._C_ascend, "router_aic_bf16_to_fp32")
+                and getattr(layer, "bias", None) is None
+                and layer.weight.data.ndim == 2
+                and layer.weight.data.device.type == "npu"
+                and layer.weight.data.shape[0] % 32 == 0
+                and layer.weight.data.shape[1] % 256 == 0
+            ):
+                w_bf16 = layer.weight.data.to(torch.bfloat16).contiguous()
+                if layer.weight.data.dtype == torch.bfloat16 or torch.equal(w_bf16.float(), weight_fp32):
+                    e_dim, h_dim = w_bf16.shape
+                    layer._router_w_zn = (
+                        w_bf16.view(e_dim // 16, 16, h_dim // 16, 16)
+                        .permute(0, 2, 3, 1)
+                        .contiguous()
+                        .view(e_dim, h_dim)
+                    )
         if "conv1d" not in layer.prefix and not skip_weight_nz_conversion:
             # 310P torch_npu rejects FRACTAL_NZ matmul when the weight-side
             # matrix has n=1 or k=1. Keep scalar gates such as Qwen MoE's

@@ -520,14 +520,14 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         return (
             shared is not None
             and not self._megamoe_shared_expert_fused
-            and self._plain_tail_add
+            and (self._plain_tail_add or get_ascend_device_type() is AscendDeviceType.A3)
             and (
                 shared_expert_gate_add_is_local(
                     shared.parallel_mode(), getattr(getattr(self.moe_config, "tp_group", None), "world_size", 0)
                 )
                 or (
                     shared.parallel_mode() is SharedExpertParallelMode.SHARED_EXPERT_DATA_PARALLEL_ONLY
-                    and get_ascend_device_type() is AscendDeviceType.A5
+                    and get_ascend_device_type() in {AscendDeviceType.A3, AscendDeviceType.A5}
                 )
             )
             and getattr(shared.layer, "expert_gate", None) is not None
@@ -727,6 +727,17 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
             shared_experts.wait_for_output()
         return fused_output
 
+    @staticmethod
+    def _can_use_ascendc_router_gemm(gate: torch.nn.Module, x: torch.Tensor) -> bool:
+        return (
+            hasattr(gate, "_router_w_zn")
+            and x.dtype == torch.bfloat16
+            and x.ndim == 2
+            and 0 < x.shape[0] <= 64
+            and x.is_contiguous()
+            and not torch.compiler.is_compiling()
+        )
+
     def _prepare_router_input(
         self,
         hidden_states: torch.Tensor,
@@ -737,12 +748,16 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         assert gate is not None
         if not hasattr(gate, "weight_fp32"):
             return hidden_states
+        if router_logits.dtype != torch.float32 and self._can_use_ascendc_router_gemm(gate, hidden_states):
+            return hidden_states
         return router_logits if router_logits.dtype == torch.float32 else hidden_states.float()
 
     def _apply_router_linear(self, router_input: torch.Tensor) -> torch.Tensor:
         """Apply the internal router gate to an already prepared input."""
         gate = self.gate
         assert gate is not None
+        if self._can_use_ascendc_router_gemm(gate, router_input):
+            return torch.ops._C_ascend.router_aic_bf16_to_fp32(router_input, gate._router_w_zn)
         # Gates without pre-cast FP32 weights keep their registered forward
         # path and its dtype semantics.
         if hasattr(gate, "weight_fp32"):
@@ -767,6 +782,8 @@ class AscendMoERunner(MoERunner):  # type: ignore[no-redef]
         if not hasattr(gate, "weight_fp32"):
             gate_out = gate(hidden_states)
             return gate_out[0] if isinstance(gate_out, tuple) else gate_out
+        if router_logits.dtype != torch.float32 and self._can_use_ascendc_router_gemm(gate, hidden_states):
+            return torch.ops._C_ascend.router_aic_bf16_to_fp32(hidden_states, gate._router_w_zn)
 
         # AscendUnquantizedLinearMethod normally pre-casts the weight so the
         # hot path only needs to materialize the FP32 activation when required.
