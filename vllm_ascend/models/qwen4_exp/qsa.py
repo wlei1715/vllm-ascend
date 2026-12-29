@@ -2207,6 +2207,78 @@ def _build_qsa_indexer_metadata(common_attn_metadata: CommonAttentionMetadata, *
 qsa_indexer.build_qsa_metadata = _build_qsa_indexer_metadata
 
 
+def _install_ascend_qsa_triton_metadata_builder() -> None:
+    """Use the fused Triton QSA metadata kernel in build_qsa_metadata on NPU.
+
+    Replaces the 15-op eager PyTorch metadata path (including an int64
+    MaskedFillAiCpu fallback taking 55-99 us per step) with the existing
+    bit-exact Triton kernel _launch_qsa_metadata_kernel.
+    """
+    from vllm.models.qwen4_exp.common import qsa_indexer as _qsa_indexer
+
+    if getattr(_qsa_indexer, "_ascend_triton_metadata_installed", False):
+        return
+    orig_build = _qsa_indexer.build_qsa_metadata
+
+    def _ascend_build_qsa_metadata(
+        common_attn_metadata,
+        token_to_req_buffer: torch.Tensor,
+        logical_positions_buffer: torch.Tensor,
+        visible_blocks_buffer: torch.Tensor,
+        slot_mapping_buffer: torch.Tensor,
+        *,
+        storage_block_size: int,
+        compress_ratio: int,
+        circular_buffer_size: int = 0,
+        k_work_metadata_buffer: torch.Tensor | None = None,
+        request_capacity: int | None = None,
+    ):
+        num_tokens = common_attn_metadata.num_actual_tokens
+        if (
+            num_tokens > 0
+            and _qsa_indexer.HAS_TRITON
+            and common_attn_metadata.query_start_loc.device.type == "npu"
+        ):
+            token_to_req = token_to_req_buffer[:num_tokens]
+            logical_positions = logical_positions_buffer[:num_tokens]
+            visible_blocks = visible_blocks_buffer[:num_tokens]
+            slot_mapping = slot_mapping_buffer[:num_tokens]
+            _qsa_indexer._launch_qsa_metadata_kernel(
+                common_attn_metadata.query_start_loc,
+                common_attn_metadata.seq_lens,
+                common_attn_metadata.slot_mapping,
+                common_attn_metadata.block_table_tensor,
+                token_to_req,
+                logical_positions,
+                visible_blocks,
+                slot_mapping,
+                k_work_metadata_buffer,
+                storage_block_size=storage_block_size,
+                compress_ratio=compress_ratio,
+                circular_buffer_size=circular_buffer_size,
+                request_capacity=request_capacity,
+            )
+            return token_to_req, logical_positions, visible_blocks, slot_mapping
+        return orig_build(
+            common_attn_metadata,
+            token_to_req_buffer,
+            logical_positions_buffer,
+            visible_blocks_buffer,
+            slot_mapping_buffer,
+            storage_block_size=storage_block_size,
+            compress_ratio=compress_ratio,
+            circular_buffer_size=circular_buffer_size,
+            k_work_metadata_buffer=k_work_metadata_buffer,
+            request_capacity=request_capacity,
+        )
+
+    _qsa_indexer.build_qsa_metadata = _ascend_build_qsa_metadata
+    _qsa_indexer._ascend_triton_metadata_installed = True
+
+
+_install_ascend_qsa_triton_metadata_builder()
+
+
 class AscendPCPQSAIndexerMetadataBuilder(QSAIndexerMetadataBuilder):
     def __init__(self, kv_cache_spec, layer_names, vllm_config, device):
         local_config = copy(vllm_config)

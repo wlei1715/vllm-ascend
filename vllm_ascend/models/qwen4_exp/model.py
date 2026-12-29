@@ -284,6 +284,21 @@ def filter_skipped_qsa_scales(
     return ((name, weight) for name, weight in weights if name not in skipped)
 
 
+@torch.library.custom_op("vllm_ascend::copy_mtp_hidden_rows", mutates_args=("dst_buffer",))
+def _copy_mtp_hidden_rows(dst_buffer: torch.Tensor, src_rows: torch.Tensor) -> None:
+    """Copy only the live token rows into the static MTP hidden buffer.
+
+    Avoids compiling slice_scatter into full-buffer (128-160 MB) TensorMove
+    kernels on every decode step under torch.compile / npugraph_ex.
+    """
+    dst_buffer[: src_rows.shape[0]].copy_(src_rows)
+
+
+@_copy_mtp_hidden_rows.register_fake
+def _copy_mtp_hidden_rows_fake(dst_buffer: torch.Tensor, src_rows: torch.Tensor) -> None:
+    return None
+
+
 class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
     """Qwen4Exp backbone with Ascend graph and DFlash2 auxiliary outputs."""
 
@@ -402,9 +417,11 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                     {**intermediate_tensors.tensors, "hidden_states": sp_shard(hidden_states)}
                 )
 
-        if self.aux_hidden_state_layers and vllm_version_is("0.36.0"):
+        if (self.aux_hidden_state_layers and vllm_version_is("0.36.0")) or self._mtp_hidden_buffer is not None:
             # The v0.36.0 upstream forward does not capture aux hidden states;
             # the local loop keeps DFlash2/EAGLE3 aux taps working on that lane.
+            # It is also used to write _mtp_hidden_buffer via the opaque
+            # row-copy custom op when only the MTP buffer is active.
             output = self._forward_with_dflash2_aux(
                 input_ids,
                 positions,
@@ -479,6 +496,11 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 aux_hidden_states.append(aux_state)
             else:
                 hidden_states, block_output, injection = layer_out
+            # (Rebased onto main @ 533fe725b: the original patch guarded the
+            # manual post-layer HC combine here, which main has since replaced
+            # by the return_aux_hidden_state=capture_here mechanism above; the
+            # MTP-only path flows through the else branch and the buffer is
+            # written below via the opaque row-copy op.)
             if deepstack_input_embeds is not None and layer_idx < len(deepstack_input_embeds):
                 deepstack_embed = deepstack_input_embeds[f"deepstack_input_embeds_{layer_idx}"]
                 if self.use_hc_sequence_parallel:
@@ -546,8 +568,7 @@ class AscendQwen4ExpModel(upstream_model.Qwen4ExpModel, EagleModelMixin):
                 sample_hidden_states = sp_all_gather(sample_hidden_states)[:full_num_tokens]
             sample_hidden_states = sample_hidden_states.contiguous()
         if self._mtp_hidden_buffer is not None:
-            num_tokens = multi_hidden.shape[0]
-            self._mtp_hidden_buffer[:num_tokens].copy_(multi_hidden)
+            torch.ops.vllm_ascend.copy_mtp_hidden_rows(self._mtp_hidden_buffer, multi_hidden)
         if aux_hidden_states:
             return sample_hidden_states, aux_hidden_states
         return sample_hidden_states
