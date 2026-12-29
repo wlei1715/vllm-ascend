@@ -543,6 +543,233 @@ def ple_conv_spec(
     )
 
 
+@triton.jit
+def _ple_conv_tiled_prefill_kernel(
+    x_ptr,
+    state_ptr,
+    w_ptr,
+    residual_ptr,
+    outer_res_ptr,
+    state_idx_ptr,
+    qsl_ptr,
+    has_init_ptr,
+    num_reqs,
+    state_idx_stride,
+    state_bs,
+    state_ws,
+    state_cs,
+    C: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    BLOCK_T: tl.constexpr,
+    STATE_LEN: tl.constexpr,
+    DILATION: tl.constexpr,
+    KERNEL_SIZE: tl.constexpr,
+    NULL_STATE_ID: tl.constexpr,
+    FUSE_RESIDUAL: tl.constexpr,
+    NUM_PROGS: tl.constexpr,
+):
+    """Persistent phase-strided sliding-window PLE prefill conv (K=4, arbitrary DILATION)."""
+    pid = tl.program_id(0)
+    num_c_blocks = C // BLOCK_C
+    c_offs = tl.arange(0, BLOCK_C)
+
+    for r in range(num_reqs):
+        q_start = tl.load(qsl_ptr + r)
+        q_end = tl.load(qsl_ptr + r + 1)
+        req_len = q_end - q_start
+        sid = tl.load(state_idx_ptr + r * state_idx_stride).to(tl.int64)
+        state_ok = sid != NULL_STATE_ID
+        sid_safe = tl.where(state_ok, sid, 0)
+        has_init = tl.load(has_init_ptr + r, mask=state_ok, other=0) != 0
+        read_state = state_ok & has_init
+        base_state = state_ptr + sid_safe * state_bs
+
+        n_t_tiles = (req_len + BLOCK_T - 1) // BLOCK_T
+        total_tiles = n_t_tiles * num_c_blocks
+
+        tile_id = pid
+        while tile_id < total_tiles:
+            t_tile = tile_id // num_c_blocks
+            c_blk = tile_id % num_c_blocks
+            c_idx = c_blk * BLOCK_C + c_offs
+            c_mask = c_idx < C
+
+            w0 = tl.load(w_ptr + 0 * C + c_idx, mask=c_mask, other=0.0).to(tl.float32)
+            w1 = tl.load(w_ptr + 1 * C + c_idx, mask=c_mask, other=0.0).to(tl.float32)
+            w2 = tl.load(w_ptr + 2 * C + c_idx, mask=c_mask, other=0.0).to(tl.float32)
+            w3 = tl.load(w_ptr + 3 * C + c_idx, mask=c_mask, other=0.0).to(tl.float32)
+
+            j_tile0 = t_tile * BLOCK_T
+            t_end = tl.minimum(j_tile0 + BLOCK_T, req_len)
+
+            for phase in tl.static_range(DILATION):
+                j = j_tile0 + phase
+                if j < t_end:
+                    h0 = j
+                    if h0 < STATE_LEN:
+                        p0 = tl.load(
+                            base_state + h0 * state_ws + c_idx * state_cs,
+                            mask=c_mask & read_state,
+                            other=0.0,
+                        ).to(tl.float32)
+                    else:
+                        p0 = tl.load(
+                            x_ptr + (q_start + h0 - STATE_LEN).to(tl.int64) * C + c_idx,
+                            mask=c_mask & state_ok,
+                            other=0.0,
+                        ).to(tl.float32)
+
+                    h1 = j + DILATION
+                    if h1 < STATE_LEN:
+                        p1 = tl.load(
+                            base_state + h1 * state_ws + c_idx * state_cs,
+                            mask=c_mask & read_state,
+                            other=0.0,
+                        ).to(tl.float32)
+                    else:
+                        p1 = tl.load(
+                            x_ptr + (q_start + h1 - STATE_LEN).to(tl.int64) * C + c_idx,
+                            mask=c_mask & state_ok,
+                            other=0.0,
+                        ).to(tl.float32)
+
+                    h2 = j + 2 * DILATION
+                    if h2 < STATE_LEN:
+                        p2 = tl.load(
+                            base_state + h2 * state_ws + c_idx * state_cs,
+                            mask=c_mask & read_state,
+                            other=0.0,
+                        ).to(tl.float32)
+                    else:
+                        p2 = tl.load(
+                            x_ptr + (q_start + h2 - STATE_LEN).to(tl.int64) * C + c_idx,
+                            mask=c_mask & state_ok,
+                            other=0.0,
+                        ).to(tl.float32)
+
+                    while j < t_end:
+                        t_abs = (q_start + j).to(tl.int64)
+                        p3 = tl.load(x_ptr + t_abs * C + c_idx, mask=c_mask & state_ok, other=0.0).to(tl.float32)
+                        acc = w0 * p0 + w1 * p1 + w2 * p2 + w3 * p3
+                        conv = acc.to(tl.bfloat16).to(tl.float32)
+                        y = conv * tl.sigmoid(conv)
+                        conv_out = tl.where(state_ok, y, 0.0).to(tl.bfloat16)
+                        if FUSE_RESIDUAL:
+                            res = tl.load(residual_ptr + t_abs * C + c_idx, mask=c_mask, other=0.0)
+                            ple_out = (res + conv_out).to(tl.bfloat16)
+                            outer = tl.load(outer_res_ptr + t_abs * C + c_idx, mask=c_mask, other=0.0)
+                            ple_out = (outer.to(tl.float32) + ple_out.to(tl.float32)).to(tl.bfloat16)
+                        else:
+                            ple_out = conv_out
+                        tl.store(residual_ptr + t_abs * C + c_idx, ple_out, mask=c_mask)
+                        p0 = p1
+                        p1 = p2
+                        p2 = p3
+                        j += DILATION
+
+            tile_id += NUM_PROGS
+
+
+@triton.jit
+def _ple_gate_persistent_kernel(
+    key_ptr,
+    value_ptr,
+    hidden_ptr,
+    nk_ptr,
+    nq_ptr,
+    ncw_ptr,
+    gated_ptr,
+    normed_ptr,
+    T,
+    key_rs,
+    value_rs,
+    eps,
+    H: tl.constexpr,
+    HC: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    NUM_PROGS: tl.constexpr,
+):
+    """Persistent AIV PLE gate: caches per-branch norm weights once per core."""
+    pid = tl.program_id(0)
+    s = pid % HC
+    worker_id = pid // HC
+    workers_per_branch = (NUM_PROGS - s + HC - 1) // HC
+
+    lanes = tl.arange(0, BLOCK_H)
+    mask = lanes < H
+    offs = s * H + lanes
+    dtype: tl.constexpr = key_ptr.dtype.element_ty
+
+    nk1 = 1.0 + tl.load(nk_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    nq1 = 1.0 + tl.load(nq_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    ncw1 = 1.0 + tl.load(ncw_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+
+    t = worker_id
+    while t < T:
+        t64 = t.to(tl.int64)
+        k = tl.load(key_ptr + t64 * key_rs + offs, mask=mask, other=0.0).to(tl.float32)
+        q = tl.load(hidden_ptr + t64 * HC * H + offs, mask=mask, other=0.0).to(tl.float32)
+
+        k_n = (k * tl.rsqrt(tl.sum(k * k) / H + eps) * nk1).to(dtype)
+        q_n = (q * tl.rsqrt(tl.sum(q * q) / H + eps) * nq1).to(dtype)
+        products = (k_n.to(tl.float32) * q_n.to(tl.float32)).to(dtype)
+        dot = tl.sum(products.to(tl.float32)).to(dtype).to(tl.float32)
+        d = (dot / tl.sqrt(float(H))).to(dtype).to(tl.float32)
+        sign = tl.where(d < 0, -1.0, 0.0)
+        sign = tl.where(d > 0, 1.0, sign)
+        magnitude = tl.sqrt(tl.maximum(tl.abs(d), 1e-6)).to(dtype)
+        g = tl.sigmoid(sign * magnitude).to(dtype).to(tl.float32)
+
+        v = tl.load(value_ptr + t64 * value_rs + lanes, mask=mask, other=0.0).to(tl.float32)
+        gated = (g * v).to(dtype)
+        gf = gated.to(tl.float32)
+        normed = (gf * tl.rsqrt(tl.sum(gf * gf) / H + eps) * ncw1).to(dtype)
+
+        tl.store(gated_ptr + t64 * HC * H + offs, gated, mask=mask)
+        tl.store(normed_ptr + t64 * HC * H + offs, normed, mask=mask)
+        t += workers_per_branch
+
+
+def ple_gate_persistent(
+    key: torch.Tensor,
+    value: torch.Tensor,
+    hidden: torch.Tensor,
+    norm_key_w: torch.Tensor,
+    norm_query_w: torch.Tensor,
+    norm_conv_w: torch.Tensor,
+    eps: float,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+
+    num_tokens = hidden.shape[0]
+    h = value.shape[-1]
+    hc = hidden.shape[-1] // h
+    gated = torch.empty_like(hidden)
+    normed = torch.empty_like(hidden)
+    num_progs = min(get_vectorcore_num(), num_tokens * hc)
+    if num_progs >= hc:
+        num_progs = (num_progs // hc) * hc
+    _ple_gate_persistent_kernel[(num_progs,)](
+        key,
+        value,
+        hidden,
+        norm_key_w,
+        norm_query_w,
+        norm_conv_w,
+        gated,
+        normed,
+        num_tokens,
+        key.stride(0),
+        value.stride(0),
+        eps,
+        H=h,
+        HC=hc,
+        BLOCK_H=triton.next_power_of_2(h),
+        NUM_PROGS=num_progs,
+    )
+    return gated, normed
+
+
 def ple_conv_prefill(
     inputs: torch.Tensor,
     residual: torch.Tensor,
@@ -580,35 +807,77 @@ def ple_conv_prefill(
     # Pure-prefill indices can be a strided block-table column view.
     state_idx_stride = state_indices.stride(0)
 
-    # Constexpr flags eliminate accesses to optional None arguments. Without a
-    # token map, state_indices is an unused but device-resident placeholder.
     weights_by_tap = conv_weights.transpose(0, 1).contiguous()
-    _ple_conv_kernel[(T, triton.cdiv(C, BLOCK_C))](
-        inputs,
-        conv_state,
-        weights_by_tap,
-        residual,
-        outer_residual,
-        state_indices,
-        query_start_loc,
-        has_initial_states,
-        token_indices if token_indices is not None else state_indices,
-        token_indices is not None,
-        num_reqs,
-        binary_search_iters,
-        state_idx_stride,
-        state_bs,
-        state_ws,
-        state_cs,
-        C=C,
-        BLOCK_C=BLOCK_C,
-        STATE_LEN=state_len,
-        DILATION=dilation,
-        KERNEL_SIZE=K,
-        FUSE_RESIDUAL=outer_residual is not None,
-        NULL_STATE_ID=NULL_BLOCK_ID,
-        num_warps=PLE_NUM_WARPS,
-    )
+    if (
+        dilation in (1, 2, 3, 4)
+        and token_indices is None
+        and K == 4
+        and T >= 64
+        and inputs.dtype == torch.bfloat16
+        and residual.dtype == torch.bfloat16
+        and inputs.is_contiguous()
+        and residual.is_contiguous()
+        and (outer_residual is None or (outer_residual.dtype == torch.bfloat16 and outer_residual.is_contiguous()))
+        and C % 1024 == 0
+    ):
+        from vllm_ascend.ops.triton.triton_utils import get_vectorcore_num
+
+        num_progs = get_vectorcore_num()
+        block_c = 2048 if C % 2048 == 0 else 1024
+        block_t = 64 if dilation >= 3 else 32
+        _ple_conv_tiled_prefill_kernel[(num_progs,)](
+            inputs,
+            conv_state,
+            weights_by_tap,
+            residual,
+            outer_residual if outer_residual is not None else residual,
+            state_indices,
+            query_start_loc,
+            has_initial_states,
+            num_reqs,
+            state_idx_stride,
+            state_bs,
+            state_ws,
+            state_cs,
+            C=C,
+            BLOCK_C=block_c,
+            BLOCK_T=block_t,
+            STATE_LEN=state_len,
+            DILATION=dilation,
+            KERNEL_SIZE=K,
+            NULL_STATE_ID=NULL_BLOCK_ID,
+            FUSE_RESIDUAL=outer_residual is not None,
+            NUM_PROGS=num_progs,
+        )
+    else:
+        # Constexpr flags eliminate accesses to optional None arguments. Without a
+        # token map, state_indices is an unused but device-resident placeholder.
+        _ple_conv_kernel[(T, triton.cdiv(C, BLOCK_C))](
+            inputs,
+            conv_state,
+            weights_by_tap,
+            residual,
+            outer_residual,
+            state_indices,
+            query_start_loc,
+            has_initial_states,
+            token_indices if token_indices is not None else state_indices,
+            token_indices is not None,
+            num_reqs,
+            binary_search_iters,
+            state_idx_stride,
+            state_bs,
+            state_ws,
+            state_cs,
+            C=C,
+            BLOCK_C=BLOCK_C,
+            STATE_LEN=state_len,
+            DILATION=dilation,
+            KERNEL_SIZE=K,
+            FUSE_RESIDUAL=outer_residual is not None,
+            NULL_STATE_ID=NULL_BLOCK_ID,
+            num_warps=PLE_NUM_WARPS,
+        )
     if not write_back:
         return
 

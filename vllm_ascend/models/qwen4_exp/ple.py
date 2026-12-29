@@ -515,9 +515,30 @@ def patch_upstream_ple_short_conv() -> None:
 
     from vllm_ascend.models.qwen4_exp.ple_quant import patch_modelslim_ple
 
-    # The AMD PLE class binds this function at module import time.  Replace
-    # only that model-local binding; other platforms keep the upstream kernel.
+    # The AMD PLE class binds these functions at module import time. Replace
+    # only those model-local bindings; other platforms keep upstream kernels.
     upstream_ple_layer.ple_conv = _ple_conv_ascend
+    orig_ple_gate = getattr(upstream_ple_layer, "_ascend_original_ple_gate", upstream_ple_layer.ple_gate)
+    if not hasattr(upstream_ple_layer, "_ascend_original_ple_gate"):
+        upstream_ple_layer._ascend_original_ple_gate = orig_ple_gate
+
+        def _ple_gate_ascend(key, value, hidden, norm_key_w, norm_query_w, norm_conv_w, eps):
+            if (
+                hidden.device.type == "npu"
+                and hidden.shape[0] >= 64
+                and key.dtype == torch.bfloat16
+                and value.dtype == torch.bfloat16
+                and hidden.dtype == torch.bfloat16
+                and key.stride(1) == 1
+                and value.stride(1) == 1
+                and hidden.is_contiguous()
+            ):
+                from vllm_ascend.ops.triton_ple import ple_gate_persistent
+
+                return ple_gate_persistent(key, value, hidden, norm_key_w, norm_query_w, norm_conv_w, eps)
+            return orig_ple_gate(key, value, hidden, norm_key_w, norm_query_w, norm_conv_w, eps)
+
+        upstream_ple_layer.ple_gate = _ple_gate_ascend
     upstream_ple_layer.MambaPrefillCheckpointExporter = _AscendPLECheckpointExporter
 
     original_attr = "_ascend_original_short_conv"
