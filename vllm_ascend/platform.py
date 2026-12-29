@@ -1204,6 +1204,26 @@ def _setup_worker_and_scheduler(
     _downgrade_swa_bounded_replay(vllm_config, ascend_config)
 
 
+def _set_default_hccl_expansion_env() -> None:
+    """Default HCCL_OP_EXPANSION_MODE=AIV on Ascend A3 when unset by user.
+
+    Moving small-message TP collectives (AllGather/ReduceScatter/AllReduce)
+    from AICPU (~70-110 us) to AIV (~30 us) significantly reduces decode step
+    latency without overriding explicit user configuration.
+    """
+    if os.environ.get("HCCL_OP_EXPANSION_MODE"):
+        return
+    try:
+        from vllm_ascend.device.device_config import get_ascend_device_type
+        from vllm_ascend.device.hardware import AscendDeviceType
+
+        if get_ascend_device_type() is AscendDeviceType.A3:
+            os.environ["HCCL_OP_EXPANSION_MODE"] = "AIV"
+            logger.info("Set HCCL_OP_EXPANSION_MODE=AIV by default on Ascend A3")
+    except Exception:
+        pass
+
+
 def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:
     # Set "PYTORCH_NPU_ALLOC_CONF=expandable_segments:True" by default to optimize NPU memory management.
     # Find more details at https://docs.vllm.ai/projects/ascend/en/latest/faqs.html#how-to-handle-the-out-of-memory-issue
@@ -1224,6 +1244,7 @@ def _set_pytorch_npu_alloc_env(vllm_config: VllmConfig) -> None:
             npu_alloc_configs += ",expandable_segments:True"
         os.environ["PYTORCH_NPU_ALLOC_CONF"] = npu_alloc_configs
         logger.info("Set PYTORCH_NPU_ALLOC_CONF=%s", npu_alloc_configs)
+    _set_default_hccl_expansion_env()
 
 
 def _config_deprecated_logging():
